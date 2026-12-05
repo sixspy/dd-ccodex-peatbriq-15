@@ -1,6 +1,7 @@
 """peatbriq · 泥炭压砖燃料台入口。"""
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request
@@ -14,6 +15,8 @@ from backend import (
     cut_flow,
     dry_flow,
     identity,
+    maint_log_flow,
+    maint_plate_flow,
     moisture_stub,
     mutex,
     peat_rules,
@@ -29,18 +32,43 @@ ROOT = Path(__file__).resolve().parent
 FRONTEND = ROOT / "frontend"
 
 app = FastAPI(title="peatbriq", version="1.0.0")
+
+# 每条工作线程各持一条 SQLite 连接，争用双开时由数据库本身的写事务串行化，
+# 而不是被一个全局连接串行化掩盖掉。「检修开机次锁」因此是真实的库级互斥。
 _CONN = None
+_CONNS: dict[int, object] = {}
+_DB_LOCK = threading.Lock()
+
+
+def _bootstrap_conn():
+    conn = store.bootstrap()
+    identity.ensure_demo_staff(conn)
+    calorimeter_stub.ensure(conn)
+    moisture_stub.ensure(conn)
+    conn.commit()
+    return conn
 
 
 def db():
     global _CONN
-    if _CONN is None:
-        _CONN = store.bootstrap()
-        identity.ensure_demo_staff(_CONN)
-        calorimeter_stub.ensure(_CONN)
-        moisture_stub.ensure(_CONN)
-        _CONN.commit()
-    return _CONN
+    with _DB_LOCK:
+        if _CONN is None:
+            for old in list(_CONNS.values()):
+                try:
+                    old.close()
+                except Exception:
+                    pass
+            _CONNS.clear()
+            conn = _bootstrap_conn()
+            _CONNS[threading.get_ident()] = conn
+            _CONN = conn
+            return conn
+        conn = _CONNS.get(threading.get_ident())
+        if conn is None:
+            # schema / 种子已在首次 bootstrap 完成；新线程只要一条普通连接即可。
+            conn = store.open_db()
+            _CONNS[threading.get_ident()] = conn
+        return conn
 
 
 @app.on_event("startup")
@@ -121,6 +149,7 @@ def api_dashboard(authorization: str | None = Header(default=None)):
         "cut": cut_flow.cut_board(conn),
         "dry": dry_flow.dry_board(conn),
         "press": press_batch_flow.press_board(conn),
+        "maint": maint_plate_flow.plate_board(conn),
         "calorific": calorific_flow.calorific_board(conn),
         "stack": stack_flow.stack_board(conn),
         "ship": ship_flow.ship_board(conn),
@@ -322,6 +351,73 @@ class ShiftBody(BaseModel):
     rack_ids: list[int] = Field(default_factory=list)
     brick_plan: int = 0
     note: str = ""
+
+
+class PlateBody(BaseModel):
+    machine_id: int
+    plate_code: str
+    reason: str = ""
+
+
+@app.get("/api/plates")
+def api_plates(
+    authorization: str | None = Header(default=None),
+    machine_id: int | None = None,
+    status: str | None = None,
+):
+    actor_from(authorization)
+    return maint_plate_flow.list_plates(db(), machine_id=machine_id, status=status)
+
+
+@app.get("/api/plates/active")
+def api_plates_active(authorization: str | None = Header(default=None)):
+    actor_from(authorization)
+    return maint_plate_flow.plate_board(db())
+
+
+@app.get("/api/plates/{plate_id}")
+def api_plate(plate_id: int, authorization: str | None = Header(default=None)):
+    actor_from(authorization)
+    row = maint_plate_flow.get_plate(db(), plate_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="检修牌不存在")
+    row = dict(row)
+    row["history"] = maint_log_flow.get_plate_history(db(), plate_id)
+    return row
+
+
+@app.post("/api/plates")
+def api_hang_plate(body: PlateBody, authorization: str | None = Header(default=None)):
+    user = actor_from(authorization, write=True)
+    try:
+        return maint_plate_flow.hang_plate(
+            db(),
+            machine_id=body.machine_id,
+            plate_code=body.plate_code,
+            reason=body.reason,
+            actor=user["login_name"],
+        )
+    except Exception as e:
+        raise map_err(e) from e
+
+
+@app.post("/api/plates/{plate_id}/pull")
+def api_pull_plate(plate_id: int, authorization: str | None = Header(default=None)):
+    user = actor_from(authorization, write=True)
+    try:
+        return maint_plate_flow.pull_plate(db(), plate_id, user["login_name"])
+    except Exception as e:
+        raise map_err(e) from e
+
+
+@app.get("/api/maint-log")
+def api_maint_log(
+    authorization: str | None = Header(default=None),
+    machine_id: int | None = None,
+    limit: int = Query(80, ge=1, le=200),
+):
+    actor_from(authorization)
+    return maint_log_flow.list_log(db(), machine_id=machine_id, limit=limit)
 
 
 class BrickBody(BaseModel):

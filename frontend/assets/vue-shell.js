@@ -34,6 +34,8 @@ createApp({
           {h:'/cut.html', t:'湿基采掘'},
           {h:'/dry.html', t:'晾晒含水'},
           {h:'/press.html', t:'机次结批'},
+          {h:'/plates.html', t:'检修挂牌'},
+          {h:'/maint.html', t:'机修台账'},
           {h:'/calorific.html', t:'热值检定'},
           {h:'/stack.html', t:'垛码入库'},
           {h:'/ship.html', t:'发运扣垛'},

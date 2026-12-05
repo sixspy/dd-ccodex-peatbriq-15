@@ -247,3 +247,17 @@ button:disabled {
 .chain span:last-child::after {
   content: "";
 }
+.flash.bad,
+.bad {
+  color: var(--warn);
+}
+
+.notice {
+  background: #fff4e0;
+  border: 1px solid #e2c79a;
+  border-radius: 8px;
+  padding: 0.55rem 0.75rem;
+  margin: 0.5rem 0;
+  font-size: 0.88rem;
+  color: var(--peat-dark);
+}

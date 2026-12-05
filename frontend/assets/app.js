@@ -52,6 +52,8 @@
           <span class="muted">进行中 / 共 ${dash.dry.rack_total} 架</span></div>
         <div class="card"><h2>压砖机次</h2><div class="stat">${dash.press.batched_count}</div>
           <span class="muted">已结批</span></div>
+        <div class="card"><h2>检修挂牌</h2><div class="stat">${dash.maint.active_count}</div>
+          <span class="muted">未摘牌机台 · 牌未摘禁开正式机次</span></div>
         <div class="card"><h2>垛场余吨</h2><div class="stat">${dash.stack.remain_tons_total}</div>
           <span class="muted">垛位 ${dash.stack.stack_count}</span></div>
         <div class="card"><h2>累计发运</h2><div class="stat">${dash.ship.shipped_tons}</div>
@@ -258,19 +260,41 @@
   }
 
   async function renderPress() {
-    const machines = await API.get("/api/machines");
-    const racks = (await API.get("/api/racks")).filter((r) => r.closed);
-    const shifts = await API.get("/api/shifts");
+    const [machines, racks, shifts] = await Promise.all([
+      API.get("/api/machines"),
+      API.get("/api/racks"),
+      API.get("/api/shifts"),
+    ]);
+    const closedRacks = racks.filter((r) => r.closed);
+    const openable = machines.filter((m) => m.openable);
+    const plated = machines.filter((m) => m.plated);
+    const machineOpts = openable.length
+      ? openable
+          .map((m) => `<option value="${m.id}">${m.machine_code} · ${m.profile_name}</option>`)
+          .join("")
+      : `<option value="">无可用机台（全部未摘牌）</option>`;
+    const platedNote = plated.length
+      ? `<p class="muted bad">带牌机台：${plated
+          .map(
+            (m) =>
+              `<span class="badge warn">${m.machine_code} · 牌${m.active_plate_code || "未摘"}</span>`
+          )
+          .join(" ")} 牌未摘禁止开启正式机次。</p>`
+      : "";
     main.innerHTML = `
       <div class="card">
         <h2>开压砖机次</h2>
+        ${platedNote}
         <form class="inline" id="form-shift">
           <label>机次号<input name="shift_code" required /></label>
-          <label>机台<select name="machine_id">${machines.map((m) => `<option value="${m.id}">${m.machine_code}</option>`).join("")}</select></label>
-          <label>晾晒架<select name="rack_id">${racks.map((r) => `<option value="${r.id}">${r.rack_code}</option>`).join("")}</select></label>
+          <label>机台<select name="machine_id">${machineOpts}</select></label>
+          <label>晾晒架<select name="rack_id">${closedRacks
+            .map((r) => `<option value="${r.id}">${r.rack_code}</option>`)
+            .join("")}</select></label>
           <label>计划砖数<input name="brick_plan" type="number" value="300" /></label>
-          <button type="submit">开机次</button>
+          <button type="submit" ${openable.length ? "" : "disabled"}>开机次</button>
         </form>
+        <p class="muted">牌未摘的机台不会出现在可选机台里；即使绕过前端，后端也会在「检修开机次锁」内拒绝落正式机次。</p>
       </div>
       <div class="card">
         <h2>结批</h2>
@@ -339,6 +363,120 @@
         flash(e.message, "err");
       }
     };
+  }
+
+  async function renderPlates() {
+    const [machines, plates, active] = await Promise.all([
+      API.get("/api/machines"),
+      API.get("/api/plates"),
+      API.get("/api/plates/active"),
+    ]);
+    const machineOpts = machines
+      .map(
+        (m) =>
+          `<option value="${m.id}">${m.machine_code} · ${m.profile_name}${
+            m.plated ? "（带牌）" : ""
+          }</option>`
+      )
+      .join("");
+    main.innerHTML = `
+      <div class="card">
+        <h2>停机检修挂牌</h2>
+        <p class="muted">挂牌后该机台的正式压砖机次无法开启；摘牌后才放行。牌未摘开次一律拒绝落库。</p>
+        <form class="inline" id="form-plate">
+          <label>机台<select name="machine_id">${machineOpts}</select></label>
+          <label>牌号<input name="plate_code" required placeholder="JX-XX-A" /></label>
+          <label>检修事由<input name="reason" /></label>
+          <button type="submit">挂牌</button>
+        </form>
+      </div>
+      <div class="card">
+        <h2>当前未摘牌（${active.active_count}）</h2>
+        ${tableFrom(active.active || [], [
+          { key: "plate_code", label: "牌号" },
+          { key: "machine_code", label: "机台" },
+          { key: "reason", label: "事由" },
+          { key: "hung_by", label: "挂牌人" },
+          { key: "hung_at", label: "挂牌时间" },
+          { key: "status", label: "状态" },
+        ])}
+        <div id="plate-pull"></div>
+      </div>
+      <div class="card">
+        <h2>检修牌一览</h2>
+        ${tableFrom(plates, [
+          { key: "plate_code", label: "牌号" },
+          { key: "machine_code", label: "机台" },
+          {
+            key: "status",
+            label: "状态",
+            fmt: (r) =>
+              r.status === "挂牌"
+                ? "<span class='badge warn'>未摘牌</span>"
+                : "<span class='badge ok'>已摘牌</span>",
+          },
+          { key: "pulled_by", label: "摘牌人" },
+          { key: "pulled_at", label: "摘牌时间" },
+        ])}
+      </div>`;
+    const pullWrap = document.getElementById("plate-pull");
+    (active.active || []).forEach((p) => {
+      const b = el("button", "", `摘牌 ${p.plate_code} · ${p.machine_code}`);
+      b.onclick = async () => {
+        try {
+          await API.post(`/api/plates/${p.id}/pull`, {});
+          flash(`已摘牌 ${p.plate_code}`, "ok");
+          renderPlates();
+        } catch (e) {
+          flash(e.message, "err");
+        }
+      };
+      pullWrap.appendChild(b);
+    });
+    document.getElementById("form-plate").onsubmit = async (ev) => {
+      ev.preventDefault();
+      const fd = new FormData(ev.target);
+      try {
+        await API.post("/api/plates", {
+          machine_id: parseInt(fd.get("machine_id"), 10),
+          plate_code: fd.get("plate_code"),
+          reason: fd.get("reason") || "",
+        });
+        flash("检修牌已挂", "ok");
+        renderPlates();
+      } catch (e) {
+        flash(e.message, "err");
+      }
+    };
+  }
+
+  async function renderMaint() {
+    const [log, active] = await Promise.all([API.get("/api/maint-log"), API.get("/api/plates/active")]);
+    main.innerHTML = `
+      <div class="grid">
+        <div class="card"><h2>未摘牌机台</h2><div class="stat">${active.active_count}</div>
+          <span class="muted">牌未摘一律禁开正式机次</span></div>
+        <div class="card"><h2>台账流水</h2><div class="stat">${log.length}</div>
+          <span class="muted">挂牌 / 摘牌全留痕</span></div>
+      </div>
+      <div class="card">
+        <h2>机修台账</h2>
+        ${tableFrom(log, [
+          { key: "created_at", label: "时间" },
+          { key: "plate_code", label: "牌号" },
+          { key: "machine_code", label: "机台" },
+          {
+            key: "action",
+            label: "动作",
+            fmt: (r) =>
+              r.action === "挂牌"
+                ? "<span class='badge warn'>挂牌</span>"
+                : "<span class='badge ok'>摘牌</span>",
+          },
+          { key: "actor", label: "工号" },
+          { key: "detail", label: "说明" },
+        ])}
+      </div>`;
   }
 
   async function renderCalorific() {
@@ -577,6 +715,8 @@
     cut: renderCut,
     dry: renderDry,
     press: renderPress,
+    plates: renderPlates,
+    maint: renderMaint,
     calorific: renderCalorific,
     stack: renderStack,
     ship: renderShip,

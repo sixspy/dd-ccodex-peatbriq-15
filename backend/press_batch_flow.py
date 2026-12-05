@@ -6,12 +6,20 @@ from datetime import datetime, timezone
 
 from backend import store
 from backend import dry_flow
-from backend.mutex import acquire, release, require_holder
+from backend import maint_plate_flow
+from backend.mutex import acquire, release, require_holder, try_lock
 from backend.policy import PolicyError, assert_rack_closed
 
 
 def list_machines(conn) -> list[dict]:
-    return store.fetchall(conn, "SELECT * FROM press_machines ORDER BY machine_code")
+    """机台列表，附带挂牌态；未摘牌机台对压砖页不可开。"""
+    machines = store.fetchall(conn, "SELECT * FROM press_machines ORDER BY machine_code")
+    for m in machines:
+        plate = maint_plate_flow.active_plate_for_machine(conn, m["id"])
+        m["plated"] = plate is not None
+        m["active_plate_code"] = plate["plate_code"] if plate else ""
+        m["openable"] = plate is None
+    return machines
 
 
 def list_shifts(conn) -> list[dict]:
@@ -67,40 +75,68 @@ def open_shift(
         raise LookupError("压砖机不存在")
     if not rack_ids:
         raise PolicyError("须挂接已收杆晾晒架次")
-    now = datetime.now(timezone.utc).isoformat()
-    feed = 0.0
-    for rid in rack_ids:
-        rack = dry_flow.get_rack(conn, rid)
-        if not rack:
-            raise LookupError(f"晾晒架不存在: {rid}")
-        assert_rack_closed(rack)
-        dt = dry_flow.dry_tons_for_rack(conn, rid)
-        feed += dt * (1.0 - float(rack.get("avg_moisture") or 40.0) / 100.0)
 
-    cur = conn.execute(
-        """INSERT INTO press_shifts(
-             shift_code, machine_id, batched, batch_token, batched_at,
-             brick_count, feed_tons, status, operator, note, created_at
-           ) VALUES (?,?,0,'','',?,?, '进行中',?,?,?)""",
-        (shift_code, machine_id, brick_plan, round(feed, 3), actor, note, now),
-    )
-    sid = cur.lastrowid
-    for rid in rack_ids:
-        rack = dry_flow.get_rack(conn, rid)
-        dry_tons = dry_flow.dry_tons_for_rack(conn, rid) * (
-            1.0 - float(rack.get("avg_moisture") or 40.0) / 100.0
-        )
-        conn.execute(
-            "INSERT INTO shift_rack_links(shift_id, rack_id, dry_tons) VALUES (?,?,?)",
-            (sid, rid, round(dry_tons, 3)),
-        )
-    conn.execute(
-        "UPDATE press_machines SET status='运行', updated_at=? WHERE id=?",
-        (now, machine_id),
-    )
-    store.write_journal(conn, actor, "shift.open", f"shift:{sid}", {"feed_tons": feed})
-    conn.commit()
-    return get_shift(conn, sid)
+    # 「检修开机次锁」：同一机台的开启请求串行化，抢不到锁直接拒绝，
+    # 从源头杜绝「争用双开双成」。
+    lock_name = maint_plate_flow.shift_lock_name(machine_id)
+    if not try_lock(conn, lock_name, actor, ttl_seconds=120):
+        raise PolicyError("检修开机次锁被占用：该机台正在开次或摘牌，请稍后重试")
+    try:
+        feed = 0.0
+        racks: list[dict] = []
+        for rid in rack_ids:
+            rack = dry_flow.get_rack(conn, rid)
+            if not rack:
+                raise LookupError(f"晾晒架不存在: {rid}")
+            assert_rack_closed(rack)
+            dt = dry_flow.dry_tons_for_rack(conn, rid)
+            feed += dt * (1.0 - float(rack.get("avg_moisture") or 40.0) / 100.0)
+            racks.append(rack)
+
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            # 牌未摘 → 正式机次行不落库，整笔开启失败。校验与落库同事务。
+            maint_plate_flow.assert_machine_unplated(conn, machine_id)
+            # 同一机台已有未结批机次 → 禁止再开，杜绝争用双开双成。
+            running = store.fetchone(
+                conn,
+                "SELECT shift_code FROM press_shifts WHERE machine_id=? AND batched=0",
+                (machine_id,),
+            )
+            if running:
+                raise PolicyError(
+                    f"机台已有未结批机次 {running['shift_code']}，禁止重复开机次"
+                )
+            now = datetime.now(timezone.utc).isoformat()
+            cur = conn.execute(
+                """INSERT INTO press_shifts(
+                     shift_code, machine_id, batched, batch_token, batched_at,
+                     brick_count, feed_tons, status, operator, note, created_at
+                   ) VALUES (?,?,0,'','',?,?, '进行中',?,?,?)""",
+                (shift_code, machine_id, brick_plan, round(feed, 3), actor, note, now),
+            )
+            sid = cur.lastrowid
+            for rid, rack in zip(rack_ids, racks):
+                dry_tons = dry_flow.dry_tons_for_rack(conn, rid) * (
+                    1.0 - float(rack.get("avg_moisture") or 40.0) / 100.0
+                )
+                conn.execute(
+                    "INSERT INTO shift_rack_links(shift_id, rack_id, dry_tons) VALUES (?,?,?)",
+                    (sid, rid, round(dry_tons, 3)),
+                )
+            conn.execute(
+                "UPDATE press_machines SET status='运行', updated_at=? WHERE id=?",
+                (now, machine_id),
+            )
+            store.write_journal(conn, actor, "shift.open", f"shift:{sid}", {"feed_tons": feed})
+            conn.commit()
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        return get_shift(conn, sid)
+    finally:
+        release(conn, lock_name, actor)
 
 
 def record_bricks(conn, shift_id: int, brick_count: int, actor: str) -> dict:

@@ -87,6 +87,54 @@
       "created_at": "2026-04-05T01:00:00+00:00"
     }
   ],
+  "plates": [
+    {
+      "plate_code": "JX-14-B",
+      "machine_id": 2,
+      "reason": "双冲压砖机液压站例行保养",
+      "status": "已摘牌",
+      "hung_by": "briquer",
+      "hung_at": "2026-04-06T02:00:00+00:00",
+      "pulled_by": "briquer",
+      "pulled_at": "2026-04-06T05:30:00+00:00"
+    },
+    {
+      "plate_code": "JX-15-A",
+      "machine_id": 3,
+      "reason": "peatbriq-15 事故现场：停机检修牌未摘，压砖机次仍被开启；本牌保持挂牌以钉住现场",
+      "status": "挂牌",
+      "hung_by": "briquer",
+      "hung_at": "2026-04-07T01:00:00+00:00",
+      "pulled_by": "",
+      "pulled_at": ""
+    }
+  ],
+  "maint_log": [
+    {
+      "plate_id": 1,
+      "machine_id": 2,
+      "action": "挂牌",
+      "actor": "briquer",
+      "detail": "液压站例行保养，停机挂牌",
+      "created_at": "2026-04-06T02:00:00+00:00"
+    },
+    {
+      "plate_id": 1,
+      "machine_id": 2,
+      "action": "摘牌",
+      "actor": "briquer",
+      "detail": "保养完毕，摘牌放行",
+      "created_at": "2026-04-06T05:30:00+00:00"
+    },
+    {
+      "plate_id": 2,
+      "machine_id": 3,
+      "action": "挂牌",
+      "actor": "briquer",
+      "detail": "peatbriq-15 停机检修挂牌，未摘",
+      "created_at": "2026-04-07T01:00:00+00:00"
+    }
+  ],
   "machines": [
     {
       "machine_code": "BRK-01",

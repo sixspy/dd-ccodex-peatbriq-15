@@ -41,6 +41,34 @@ def acquire(conn, lock_name: str, actor: str, ttl_seconds: int = 120) -> dict:
     return {"lock_name": lock_name, "holder": actor, "generation": gen, "expires_at": expires}
 
 
+def try_lock(conn, lock_name: str, actor: str, ttl_seconds: int = 120) -> bool:
+    """原子抢锁：单条条件 UPSERT，已到期或无人持有时才可能成功；不可重入。
+
+    返回 True 表示本次抢到锁并已落库；False 表示锁被他人持有，且已记 lost 痕迹。
+    """
+    now = datetime.now(timezone.utc)
+    expires = (now + timedelta(seconds=ttl_seconds)).isoformat()
+    cur = conn.execute(
+        """
+        INSERT INTO mutex_holders(lock_name, holder, generation, expires_at)
+        VALUES (?,?,1,?)
+        ON CONFLICT(lock_name) DO UPDATE SET
+          holder=excluded.holder,
+          generation=mutex_holders.generation + 1,
+          expires_at=excluded.expires_at
+        WHERE mutex_holders.expires_at <= ?
+        """,
+        (lock_name, actor, expires, now.isoformat()),
+    )
+    won = cur.rowcount > 0
+    conn.execute(
+        "INSERT INTO mutex_traces(lock_name, actor, outcome, created_at) VALUES (?,?,?,?)",
+        (lock_name, actor, "won" if won else "lost", now.isoformat()),
+    )
+    conn.commit()
+    return won
+
+
 def release(conn, lock_name: str, actor: str) -> dict:
     held = store.fetchone(conn, "SELECT * FROM mutex_holders WHERE lock_name=?", (lock_name,))
     if not held:

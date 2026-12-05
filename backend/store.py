@@ -23,6 +23,8 @@ def open_db(path: Path | None = None) -> sqlite3.Connection:
     c = sqlite3.connect(str(p), check_same_thread=False)
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA foreign_keys = ON")
+    # 争用双开时允许短暂排队，避免直接抛出 database is locked。
+    c.execute("PRAGMA busy_timeout = 5000")
     return c
 
 
@@ -214,6 +216,30 @@ CREATE TABLE IF NOT EXISTS stub_moisture_meter (
   last_pct REAL,
   updated_at TEXT
 );
+
+-- 停机检修牌：挂在机台上，未摘牌禁止开启该机台正式压砖机次。
+CREATE TABLE IF NOT EXISTS maint_plates (
+  id INTEGER PRIMARY KEY,
+  plate_code TEXT NOT NULL UNIQUE,
+  machine_id INTEGER NOT NULL REFERENCES press_machines(id),
+  reason TEXT DEFAULT '',
+  status TEXT NOT NULL DEFAULT '挂牌',
+  hung_by TEXT DEFAULT '',
+  hung_at TEXT NOT NULL,
+  pulled_by TEXT DEFAULT '',
+  pulled_at TEXT DEFAULT ''
+);
+
+-- 机修台账：每一次挂牌 / 摘牌都作为不可变流水落账。
+CREATE TABLE IF NOT EXISTS maint_log (
+  id INTEGER PRIMARY KEY,
+  plate_id INTEGER NOT NULL REFERENCES maint_plates(id),
+  machine_id INTEGER NOT NULL REFERENCES press_machines(id),
+  action TEXT NOT NULL,
+  actor TEXT DEFAULT '',
+  detail TEXT DEFAULT '',
+  created_at TEXT NOT NULL
+);
 """
 
 
@@ -336,6 +362,35 @@ def load_seed(conn: sqlite3.Connection) -> None:
                 r["created_at"],
             ),
         )
+    for pl in data.get("plates", []):
+        conn.execute(
+            """INSERT INTO maint_plates(plate_code, machine_id, reason, status, hung_by, hung_at,
+                 pulled_by, pulled_at)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (
+                pl["plate_code"],
+                pl["machine_id"],
+                pl.get("reason", ""),
+                pl.get("status", "挂牌"),
+                pl.get("hung_by", ""),
+                pl["hung_at"],
+                pl.get("pulled_by", ""),
+                pl.get("pulled_at", ""),
+            ),
+        )
+    for lg in data.get("maint_log", []):
+        conn.execute(
+            """INSERT INTO maint_log(plate_id, machine_id, action, actor, detail, created_at)
+               VALUES (?,?,?,?,?,?)""",
+            (
+                lg["plate_id"],
+                lg["machine_id"],
+                lg["action"],
+                lg.get("actor", ""),
+                lg.get("detail", ""),
+                lg["created_at"],
+            ),
+        )
     conn.execute(
         "INSERT OR IGNORE INTO stub_calorimeter(id, linked, last_mj_kg, updated_at) VALUES (1,0,NULL,NULL)"
     )
@@ -345,8 +400,64 @@ def load_seed(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+def ensure_incident_plate(conn: sqlite3.Connection) -> None:
+    """把 peatbriq-15 事故现场作为数据钉住：BRK-03 的停机检修牌保持未摘。
+
+    对已播种过的库也生效（load_seed 会早退），保证现场不会被「洗白」。
+    """
+    if not SEED.is_file():
+        return
+    data = json.loads(SEED.read_text(encoding="utf-8"))
+    incident = next(
+        (pl for pl in data.get("plates", []) if pl.get("status") == "挂牌"),
+        None,
+    )
+    if not incident:
+        return
+    exists = fetchone(
+        conn,
+        "SELECT id FROM maint_plates WHERE plate_code=?",
+        (incident["plate_code"],),
+    )
+    if exists:
+        return
+    machine = fetchone(
+        conn,
+        "SELECT id FROM press_machines WHERE machine_code=?",
+        ("BRK-03",),
+    )
+    machine_id = machine["id"] if machine else 1
+    conn.execute(
+        """INSERT INTO maint_plates(plate_code, machine_id, reason, status, hung_by, hung_at,
+             pulled_by, pulled_at)
+           VALUES (?,?,?,?,?,?,?,?)""",
+        (
+            incident["plate_code"],
+            machine_id,
+            incident.get("reason", ""),
+            "挂牌",
+            incident.get("hung_by", ""),
+            incident.get("hung_at", ""),
+            "",
+            "",
+        ),
+    )
+    conn.execute(
+        """INSERT INTO maint_log(plate_id, machine_id, action, actor, detail, created_at)
+           SELECT id, machine_id, '挂牌', ?, ?, ? FROM maint_plates WHERE plate_code=?""",
+        (
+            incident.get("hung_by", ""),
+            "peatbriq-15 停机检修挂牌，未摘",
+            incident.get("hung_at", ""),
+            incident["plate_code"],
+        ),
+    )
+    conn.commit()
+
+
 def bootstrap(path: Path | None = None) -> sqlite3.Connection:
     conn = open_db(path)
     init_schema(conn)
     load_seed(conn)
+    ensure_incident_plate(conn)
     return conn
